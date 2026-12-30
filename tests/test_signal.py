@@ -18,28 +18,54 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 PLUGIN = ROOT / "plugins" / "signal" / "signal.py"
 
 MOTE_STUB = '''#!/usr/bin/env {python}
-import json, sys
+import json, os, select, sys
 resumed = "--session" in sys.argv
-print(json.dumps({{"type": "session", "id": "20261202-120000-abcd"}}), flush=True)
-for line in sys.stdin:
+log = open(os.path.join(os.environ["MOTE_HOME"], "events.jsonl"), "a")
+def emit(event):
+    print(json.dumps(event), flush=True)
+def read():
+    line = sys.stdin.readline()
+    if not line:
+        sys.exit(0)
     event = json.loads(line)
-    if event.get("type") == "message":
-        print(json.dumps({{"type": "left", "id": event["id"]}}), flush=True)
+    log.write(json.dumps(event) + "\\n")
+    log.flush()
+    return event
+emit({{"type": "session", "id": "20261202-120000-abcd"}})
+while True:
+    event = read()
+    if event.get("type") == "message":  # no turn runs: mote leaves it
+        emit({{"type": "left", "id": event["id"]}})
         continue
     if event.get("type") != "prompt":
         continue
     said = ("again: " if resumed else "") + "you said " + event["text"]
-    print(json.dumps({{"type": "text", "text": said}}), flush=True)
-    print(json.dumps({{"type": "state", "patch": {{"messages": {{"msg-2": {{"text": said}}}}}}}}), flush=True)
-    print(json.dumps({{"type": "state", "patch": {{"state": "idle", "stop": "end_turn"}}}}), flush=True)
+    emit({{"type": "text", "text": said}})
+    emit({{"type": "state", "patch": {{"messages": {{"msg-2": {{"text": said}}}}}}}})
+    # A message that reaches a running turn is answered inside it, before the turn goes idle.
+    while select.select([sys.stdin], [], [], 1.0)[0]:
+        message = read()
+        if message.get("type") != "message":
+            break
+        said = "you said " + message["text"]
+        emit({{"type": "taken", "id": message["id"]}})
+        emit({{"type": "text", "text": said}})
+        emit({{"type": "state", "patch": {{"messages": {{"msg-3": {{"text": said}}}}}}}})
+    emit({{"type": "state", "patch": {{"state": "idle", "stop": "end_turn"}}}})
 '''
 
 SIGNAL_STUB = '''#!/usr/bin/env {python}
-import json, sys
-print(json.dumps({{"jsonrpc": "2.0", "method": "receive", "params": {{"envelope": {{
-    "sourceNumber": "+37255555556", "timestamp": 1, "dataMessage": {{"message": "hi from the wire"}}}}}}}}), flush=True)
+import json, os, sys, threading, time
+log = open(os.path.join(os.environ["MOTE_HOME"], "signal-sent.jsonl"), "a")
+def emit():
+    time.sleep(0.3)
+    print(json.dumps({{"jsonrpc": "2.0", "method": "receive", "params": {{"envelope": {{
+        "sourceNumber": "+37255555556", "timestamp": 1, "dataMessage": {{"message": "ENVELOPE_TEXT"}}}}}}}}), flush=True)
+threading.Thread(target=emit, daemon=True).start()
 for line in sys.stdin:
     request = json.loads(line)
+    log.write(json.dumps(request) + "\\n")
+    log.flush()
     print(json.dumps({{"jsonrpc": "2.0", "id": request["id"], "result": {{"timestamp": 999}}}}), flush=True)
 '''
 
@@ -122,6 +148,33 @@ class SignalPluginTest(unittest.TestCase):
         self.assertEqual(self.deliver(envelope("+37255555556", "first"), replies=2),
                          [("+37255555556", "you said first"), ("+37255555556", "you said second")])
         self.assertEqual(self.bridge.chats["+37255555556"].waiting, {})
+        events = [json.loads(line) for line in (self.home / "events.jsonl").read_text().splitlines()]
+        self.assertEqual([e["type"] for e in events], ["prompt", "message"])  # one turn, not a second prompt
+
+    def test_a_group_message_is_left_alone(self):
+        group = envelope("+37255555556", "anyone up for pizza tonight?")
+        group["dataMessage"]["groupInfo"] = {"groupId": "abc="}
+        self.assertEqual(self.deliver(group, replies=0), [])
+        self.assertEqual(self.bridge.chats, {})
+
+    def test_new_does_not_stall_the_signal_reader_thread(self):
+        # Regression: report -> Signal.call waits for a response that only the reader thread can read.
+        # Handling /new on that thread stalled every envelope for the timeout and sent nothing.
+        stub = self.home / "signal-stub"
+        stub.write_text(textwrap.dedent(SIGNAL_STUB).format(python=sys.executable).replace("ENVELOPE_TEXT", "/new"))
+        stub.chmod(0o755)
+        bridge = self.plugin.Bridge({"SIGNAL_ACCOUNT": "+37255555555", "SIGNAL_ALLOWED": "+37255555556:emin",
+                                     "SIGNAL_CLI": str(stub)}, mote=str(self.home / "mote-stub"))
+        bridge.signal.start()
+        sent = self.home / "signal-sent.jsonl"
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if sent.exists() and "A new session starts" in sent.read_text():
+                break
+            time.sleep(0.05)
+        bridge.signal.close()
+        self.assertTrue(sent.exists(), "no send request reached signal-cli within 15s")
+        self.assertIn("A new session starts", sent.read_text())
 
     def test_an_answer_carries_the_message_that_it_answers(self):
         sent = self.deliver(envelope("+37255555556", "yes", quote={"authorNumber": "+37255555555",
@@ -141,7 +194,8 @@ class SignalPluginTest(unittest.TestCase):
 
     def test_the_jsonrpc_of_signal_cli_is_read(self):
         stub = self.home / "signal-stub"
-        stub.write_text(textwrap.dedent(SIGNAL_STUB).format(python=sys.executable))
+        stub.write_text(textwrap.dedent(SIGNAL_STUB).format(python=sys.executable).replace("ENVELOPE_TEXT",
+                                                                                           "hi from the wire"))
         stub.chmod(0o755)
         seen = []
         signal = self.plugin.Signal({"SIGNAL_ACCOUNT": "+37255555555", "SIGNAL_CLI": str(stub)}, seen.append)

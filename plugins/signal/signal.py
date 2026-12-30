@@ -139,6 +139,7 @@ class Chat:
         self.bridge, self.number = bridge, number
         self.proc = None
         self.busy = False
+        self.dropped = False  # closed on purpose (/new), so a turn that dies with it says nothing
         self.user = ""
         self.handoff = threading.Lock()
         self.waiting = {}
@@ -177,14 +178,21 @@ class Chat:
                     pass
             self.proc = None
 
+    def drop(self):
+        """Close on purpose: the turn that dies with it must not report a failure."""
+        self.dropped = True
+        self.close()
+
     def work(self):
         while True:
             text = self.inbox.get()
+            self.dropped = False
             try:
                 self.turn(text)
             except Exception as error:
                 self.close()
-                self.bridge.report(self.number, f"mote did not finish this turn: {error}")
+                if not self.dropped:
+                    self.bridge.report(self.number, f"mote did not finish this turn: {error}")
 
     def turn(self, text):
         if not self.proc or self.proc.poll() is not None:
@@ -262,6 +270,8 @@ class Bridge:
         if number not in self.allowed:
             return
         data = envelope.get("dataMessage") or {}
+        if data.get("groupInfo"):
+            return  # groups are left alone: an answer would go to the sender, not the group
         text = (data.get("message") or "").strip()
         stamp = envelope.get("timestamp", 0)
         command = text.split()[0] if text else ""
@@ -271,10 +281,13 @@ class Bridge:
                 known.stop()
             if command == "/new":
                 if known:
-                    known.close()
+                    known.drop()
                 self.state["sessions"].pop(number, None)
                 self.save()
-                self.report(number, "A new session starts with your next message.")
+                # Off the reader thread: report -> Signal.call waits for a response that only this
+                # thread can read. Waiting here would stall every envelope for the timeout.
+                threading.Thread(target=self.report, args=(number, "A new session starts with your next message."),
+                                 daemon=True).start()
             return
         if not text:
             return
